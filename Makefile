@@ -18,12 +18,13 @@ qemu: $(QEMU_BIN)
 
 $(QEMU_BIN): $(QEMU_DIR)/hw/usb/kronos-nks4.c $(QEMU_DIR)/hw/isa/kronos-keybed.c
 	cd $(QEMU_DIR) && mkdir -p build && cd build && \
-		../configure --target-list=i386-softmmu --disable-docs --disable-gtk --disable-sdl \
-			$(if $(shell which ccache 2>/dev/null),--ccache) && \
+		../configure --target-list=i386-softmmu --disable-docs --disable-gtk --disable-sdl --disable-fuse && \
 		ninja -C . qemu-system-i386
 
 $(QEMU_DIR)/hw/usb/kronos-nks4.c: src/qemu/kronos-nks4.c | $(QEMU_DIR)
 	cp $< $@
+	@grep -q 'Kronos:' $(QEMU_DIR)/hw/usb/hcd-ehci.c || \
+		git -C $(QEMU_DIR) apply ../../src/qemu/qemu-kronos.patch
 	@grep -q 'kronos-nks4' $(QEMU_DIR)/hw/usb/meson.build || \
 		echo "system_ss.add(when: 'CONFIG_USB_NKS4', if_true: files('kronos-nks4.c'))" >> $(QEMU_DIR)/hw/usb/meson.build
 	@grep -q 'USB_NKS4' $(QEMU_DIR)/hw/usb/Kconfig || \
@@ -43,8 +44,9 @@ $(QEMU_DIR):
 run: $(QEMU_BIN) local/kronos.img
 	./scripts/run.sh
 
-local/kronos.img: disk
-	@true
+# Only when missing: "disk" is phony and would rebuild the image on every run
+local/kronos.img:
+	$(MAKE) disk
 
 # --- Documentation ---
 docs: docs-html

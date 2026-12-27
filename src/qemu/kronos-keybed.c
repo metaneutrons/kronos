@@ -27,10 +27,14 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/fifo8.h"
+#include "qemu/timer.h"
 #include "hw/isa/isa.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "qom/object.h"
+
+void kronos_keybed_note(uint8_t note, uint8_t velocity);  /* used by kronos-nks4.c */
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * Super I/O Configuration
@@ -68,12 +72,13 @@
  *   - (base - 0x100) <= 0xEF8
  *   - (base & 7) == 0
  *
- * IRQ5 is used to avoid conflict with COM1's IRQ4. The RTAI interrupt
- * handler in OA.ko receives the keybed response via this IRQ.
+ * IRQ3 is edge-triggered and free (no COM2). IRQ 5/9/10/11 do not work: the
+ * PC firmware declares them level-triggered, and the RTAI handler in OA.ko
+ * never unmasks a level interrupt, so only the first one would arrive.
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 #define UART_BASE_ADDR          0x240   /* 16550 UART base I/O address */
-#define UART_IRQ_NUM            5       /* Hardware interrupt line */
+#define UART_IRQ_NUM            3       /* Hardware interrupt line */
 #define UART_NUM_REGISTERS      8       /* Standard 16550 register count */
 
 /* 16550 register offsets (relative to base) */
@@ -105,15 +110,17 @@
  * Keybed Protocol Constants
  *
  * The handshake is minimal: host sends one byte, device responds with three.
- * After startup, the same UART carries standard MIDI messages (Note On/Off,
- * Aftertouch, CC) from the keyboard scanner.
+ * After startup the scanner sends 3-byte key messages that look like MIDI but
+ * are not: [0x90 | (t & 1), note, t >> 1] for key down and 0x80 for key up,
+ * where t is the 8-bit time between the two key contacts (small = fast/loud).
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 #define KEYBED_HANDSHAKE_REQ    0xA5    /* Host → Device: "are you there?" */
 #define KEYBED_HANDSHAKE_ACK    0xA0    /* Device → Host: "yes" (0xA0–0xAF) */
 #define KEYBED_VERSION_HI       0x02    /* Keyboard firmware version 2.1 */
 #define KEYBED_VERSION_LO       0x01
-#define KEYBED_RESPONSE_LEN     3       /* ACK + version high + version low */
+#define KEYBED_FIFO_LEN         256     /* Deeper than a 16550; loses no chords */
+#define KEYBED_RETRY_NS         (2 * SCALE_MS)
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * Device State
@@ -132,14 +139,12 @@ struct KronosKeybedState {
     uint8_t     sio_unlock_count;   /* Consecutive 0x87 writes seen */
 
     /* --- 16550 UART state --- */
-    uint8_t     uart_lsr;           /* Line Status Register */
     uint8_t     uart_lcr;           /* Line Control Register */
     uint8_t     uart_ier;           /* Interrupt Enable Register */
     uint8_t     uart_mcr;           /* Modem Control Register */
-    uint8_t     uart_rx_buf[KEYBED_RESPONSE_LEN];  /* Receive FIFO */
-    uint8_t     uart_rx_count;      /* Bytes available in rx_buf */
-    uint8_t     uart_rx_pos;        /* Current read position */
+    Fifo8       uart_rx;            /* Receive FIFO */
     qemu_irq    irq;                /* Hardware interrupt line */
+    QEMUTimer  *retry;              /* Repeats a missed interrupt edge */
 
     /* --- Port I/O registrations --- */
     PortioList  sio_portio;
@@ -235,6 +240,58 @@ static const MemoryRegionPortio sio_portio_list[] = {
  * The DLAB (Divisor Latch Access Bit) in LCR switches register 0/1
  * between data mode and baud rate divisor mode.
  * ═══════════════════════════════════════════════════════════════════════════ */
+static void uart_update_irq(KronosKeybedState *s)
+{
+    qemu_set_irq(s->irq, (s->uart_ier & IER_RX_AVAIL) &&
+                         !fifo8_is_empty(&s->uart_rx));
+}
+
+/*
+ * The line is edge-triggered: if the guest misses one edge, the line stays
+ * high and no later key gets through. Pulse again until the FIFO is read.
+ */
+static void uart_retry(void *opaque)
+{
+    KronosKeybedState *s = opaque;
+
+    if (!fifo8_is_empty(&s->uart_rx)) {
+        qemu_irq_lower(s->irq);
+        uart_update_irq(s);
+        timer_mod(s->retry, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                            KEYBED_RETRY_NS);
+    }
+}
+
+static void uart_receive(KronosKeybedState *s, uint8_t b0, uint8_t b1, uint8_t b2)
+{
+    uint8_t msg[3] = { b0, b1, b2 };
+
+    if (fifo8_num_free(&s->uart_rx) >= sizeof(msg)) {
+        fifo8_push_all(&s->uart_rx, msg, sizeof(msg));
+    }
+    uart_update_irq(s);
+    if (!timer_pending(s->retry)) {
+        timer_mod(s->retry, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                            KEYBED_RETRY_NS);
+    }
+}
+
+/* Called by the panel device; velocity 0 releases the key */
+void kronos_keybed_note(uint8_t note, uint8_t velocity)
+{
+    Object *obj = object_resolve_path_type("", TYPE_KRONOS_KEYBED, NULL);
+    KronosKeybedState *s;
+    uint8_t t = velocity ? 2 * (127 - (velocity & 0x7F)) : 128;
+
+    if (!obj) {
+        return;
+    }
+    s = KRONOS_KEYBED(obj);
+    if (s->uart_ier & IER_RX_AVAIL) {   /* else the synth is not up yet */
+        uart_receive(s, (velocity ? 0x90 : 0x80) | (t & 1), note & 0x7F, t >> 1);
+    }
+}
+
 static uint32_t uart_read(void *opaque, uint32_t addr)
 {
     KronosKeybedState *s = opaque;
@@ -246,12 +303,9 @@ static uint32_t uart_read(void *opaque, uint32_t addr)
             return 0x01;  /* DLL: divisor latch low (baud rate config) */
         }
         /* Read next byte from receive buffer */
-        if (s->uart_rx_pos < s->uart_rx_count) {
-            uint8_t byte = s->uart_rx_buf[s->uart_rx_pos++];
-            if (s->uart_rx_pos >= s->uart_rx_count) {
-                s->uart_lsr &= ~LSR_DATA_READY;
-                qemu_irq_lower(s->irq);
-            }
+        if (!fifo8_is_empty(&s->uart_rx)) {
+            uint8_t byte = fifo8_pop(&s->uart_rx);
+            uart_update_irq(s);
             return byte;
         }
         return 0x00;
@@ -263,14 +317,15 @@ static uint32_t uart_read(void *opaque, uint32_t addr)
         return s->uart_ier;
 
     case UART_REG_IIR_FCR:
-        if (s->uart_lsr & LSR_DATA_READY) {
+        if ((s->uart_ier & IER_RX_AVAIL) && !fifo8_is_empty(&s->uart_rx)) {
             return IIR_RX_DATA_AVAIL;
         }
         return IIR_NO_INTERRUPT;
 
     case UART_REG_LCR:  return s->uart_lcr;
     case UART_REG_MCR:  return s->uart_mcr;
-    case UART_REG_LSR:  return s->uart_lsr | LSR_THRE | LSR_TEMT;
+    case UART_REG_LSR:  return LSR_THRE | LSR_TEMT |
+                        (fifo8_is_empty(&s->uart_rx) ? 0 : LSR_DATA_READY);
     case UART_REG_MSR:  return 0x00;
     case UART_REG_SCR:  return 0x00;
     default:            return 0xFF;
@@ -301,16 +356,8 @@ static void uart_write(void *opaque, uint32_t addr, uint32_t val)
          * handler (CSTGComPort::RTAIInterruptHandler).
          */
         if (val == KEYBED_HANDSHAKE_REQ) {
-            s->uart_rx_buf[0] = KEYBED_HANDSHAKE_ACK;
-            s->uart_rx_buf[1] = KEYBED_VERSION_HI;
-            s->uart_rx_buf[2] = KEYBED_VERSION_LO;
-            s->uart_rx_count  = KEYBED_RESPONSE_LEN;
-            s->uart_rx_pos    = 0;
-            s->uart_lsr      |= LSR_DATA_READY;
-
-            if (s->uart_ier & IER_RX_AVAIL) {
-                qemu_irq_raise(s->irq);
-            }
+            uart_receive(s, KEYBED_HANDSHAKE_ACK, KEYBED_VERSION_HI,
+                         KEYBED_VERSION_LO);
         }
         break;
 
@@ -319,6 +366,7 @@ static void uart_write(void *opaque, uint32_t addr, uint32_t val)
             break;  /* DLM write — baud rate config, ignored */
         }
         s->uart_ier = val;
+        uart_update_irq(s);
         break;
 
     case UART_REG_IIR_FCR:
@@ -354,8 +402,8 @@ static void kronos_keybed_realize(DeviceState *dev, Error **errp)
     /* Super I/O starts locked (requires 0x87 × 2 to unlock) */
     s->sio_locked = true;
 
-    /* UART starts with TX ready (THRE + TEMT set) */
-    s->uart_lsr = LSR_THRE | LSR_TEMT;
+    fifo8_create(&s->uart_rx, KEYBED_FIFO_LEN);
+    s->retry = timer_new_ns(QEMU_CLOCK_VIRTUAL, uart_retry, s);
 
     /* Allocate IRQ line matching the value returned by SIO register 0x70 */
     s->irq = isa_get_irq(isa, UART_IRQ_NUM);

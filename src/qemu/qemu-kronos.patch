@@ -1,0 +1,192 @@
+diff --git a/hw/i386/x86-cpu.c b/hw/i386/x86-cpu.c
+index 1a86a853..534649a7 100644
+--- a/hw/i386/x86-cpu.c
++++ b/hw/i386/x86-cpu.c
+@@ -26,6 +26,7 @@
+ #include "trace.h"
+ 
+ #include "hw/i386/x86.h"
++#include "qemu/timer.h"
+ #include "target/i386/cpu.h"
+ #include "hw/intc/i8259.h"
+ #include "hw/irq.h"
+@@ -34,7 +35,12 @@
+ /* TSC handling */
+ uint64_t cpu_get_tsc(CPUX86State *env)
+ {
+-    return cpus_get_elapsed_ticks();
++    /*
++     * Kronos: 2.496 GHz, the rate the disk image's boot script gives RTAI,
++     * whatever the host's clock. The synth admits voices by comparing free
++     * cycles with costs tabled on Korg's CPU; at a low rate no voice fits.
++     */
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) * 312 / 125;
+ }
+ 
+ /* IRQ handling */
+diff --git a/hw/usb/hcd-ehci.c b/hw/usb/hcd-ehci.c
+index b090f253..975b0b1c 100644
+--- a/hw/usb/hcd-ehci.c
++++ b/hw/usb/hcd-ehci.c
+@@ -44,7 +44,12 @@
+ #define NB_MAXINTRATE    8        // Max rate at which controller issues ints
+ #define BUFF_SIZE        5*4096   // Max bytes to transfer per transaction
+ #define MAX_QH           100      // Max allowable queue heads in a chain
+-#define MIN_UFR_PER_TICK 24       /* Min frames to process when catching up */
++/*
++ * Kronos: never run past an interrupt the guest has not acknowledged. Its
++ * audio driver loses the isochronous streams for good once frindex gets
++ * 20 ms ahead of the last scheduled packet.
++ */
++#define MIN_UFR_PER_TICK 0
+ #define PERIODIC_ACTIVE  512      /* Micro-frames */
+ 
+ /*  Internal periodic / asynchronous schedule state machine states
+@@ -1069,6 +1074,7 @@ static void ehci_opreg_write(void *ptr, hwaddr addr,
+         ehci_clear_usbsts(s, val);          // bits 0 through 5 are R/WC
+         val = s->usbsts;
+         ehci_update_irq(s);
++        qemu_bh_schedule(s->async_bh);      /* Kronos: resume catching up */
+         break;
+ 
+     case USBINTR:
+@@ -2284,7 +2290,7 @@ static void ehci_work_bh(void *opaque)
+ 
+         if (uframes > (ehci->maxframes * 8)) {
+             skipped_uframes = uframes - (ehci->maxframes * 8);
+-            ehci_update_frindex(ehci, skipped_uframes);
++            /* Kronos: drop the time, do not move frindex (see above) */
+             ehci->last_run_ns += UFRAME_TIMER_NS * skipped_uframes;
+             uframes -= skipped_uframes;
+             DPRINTF("WARNING - EHCI skipped %"PRIu64" uframes\n",
+diff --git a/target/i386/ops_sse.h b/target/i386/ops_sse.h
+index 853196b2..910cd744 100644
+--- a/target/i386/ops_sse.h
++++ b/target/i386/ops_sse.h
+@@ -22,6 +22,45 @@
+ #include "crypto/aes-round.h"
+ #include "crypto/clmul.h"
+ 
++/*
++ * Kronos: SSE floats run on the host FPU. softfloat, one lane at a time, took
++ * 75% of the CPU and left room for a single synth voice.
++ * Limitation: MXCSR exception flags, rounding mode, DAZ/FZ and NaN signs are not
++ * modelled here; the synth engine uses none of them. Conversions still are.
++ */
++#ifndef KRONOS_HOST_SSE
++#define KRONOS_HOST_SSE
++#define HOST_FP(size, type)                                                 \
++static inline type to_host ## size(float ## size a)                         \
++{ union { float ## size f; type h; } u = { .f = a }; return u.h; }          \
++static inline float ## size of_host ## size(type a)                         \
++{ union { type h; float ## size f; } u = { .h = a }; return u.f; }          \
++static inline FloatRelation host_cmp ## size(float ## size x, float ## size y) \
++{                                                                           \
++    type a = to_host ## size(x), b = to_host ## size(y);                    \
++    return a < b ? float_relation_less : a == b ? float_relation_equal :    \
++           a > b ? float_relation_greater : float_relation_unordered;       \
++}
++HOST_FP(32, float)
++HOST_FP(64, double)
++#define float32_add(a, b, st) of_host32(to_host32(a) + to_host32(b))
++#define float32_sub(a, b, st) of_host32(to_host32(a) - to_host32(b))
++#define float32_mul(a, b, st) of_host32(to_host32(a) * to_host32(b))
++#define float32_div(a, b, st) of_host32(to_host32(a) / to_host32(b))
++#define float32_sqrt(a, st)   of_host32(sqrtf(to_host32(a)))
++#define float32_lt(a, b, st)  (to_host32(a) < to_host32(b))
++#define float32_compare(a, b, st)       host_cmp32(a, b)
++#define float32_compare_quiet(a, b, st) host_cmp32(a, b)
++#define float64_add(a, b, st) of_host64(to_host64(a) + to_host64(b))
++#define float64_sub(a, b, st) of_host64(to_host64(a) - to_host64(b))
++#define float64_mul(a, b, st) of_host64(to_host64(a) * to_host64(b))
++#define float64_div(a, b, st) of_host64(to_host64(a) / to_host64(b))
++#define float64_sqrt(a, st)   of_host64(sqrt(to_host64(a)))
++#define float64_lt(a, b, st)  (to_host64(a) < to_host64(b))
++#define float64_compare(a, b, st)       host_cmp64(a, b)
++#define float64_compare_quiet(a, b, st) host_cmp64(a, b)
++#endif
++
+ #if SHIFT == 0
+ #define Reg MMXReg
+ #define XMM_ONLY(...)
+@@ -467,18 +506,26 @@ void glue(helper_pshufhw, SUFFIX)(Reg *d, Reg *s, int order)
+     void glue(helper_ ## name ## ps, SUFFIX)(CPUX86State *env,          \
+             Reg *d, Reg *v, Reg *s)                                     \
+     {                                                                   \
++        float32 r[2 << SHIFT];  /* lets the compiler use SIMD */        \
+         int i;                                                          \
+         for (i = 0; i < 2 << SHIFT; i++) {                              \
+-            d->ZMM_S(i) = F(32, v->ZMM_S(i), s->ZMM_S(i));              \
++            r[i] = F(32, v->ZMM_S(i), s->ZMM_S(i));                     \
++        }                                                               \
++        for (i = 0; i < 2 << SHIFT; i++) {                              \
++            d->ZMM_S(i) = r[i];                                         \
+         }                                                               \
+     }                                                                   \
+                                                                         \
+     void glue(helper_ ## name ## pd, SUFFIX)(CPUX86State *env,          \
+             Reg *d, Reg *v, Reg *s)                                     \
+     {                                                                   \
++        float64 r[1 << SHIFT];  /* lets the compiler use SIMD */        \
+         int i;                                                          \
+         for (i = 0; i < 1 << SHIFT; i++) {                              \
+-            d->ZMM_D(i) = F(64, v->ZMM_D(i), s->ZMM_D(i));              \
++            r[i] = F(64, v->ZMM_D(i), s->ZMM_D(i));                     \
++        }                                                               \
++        for (i = 0; i < 1 << SHIFT; i++) {                              \
++            d->ZMM_D(i) = r[i];                                         \
+         }                                                               \
+     }
+ 
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index 2a6be4c7..f2a33c57 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -342,6 +342,47 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+         return ppoll((struct pollfd *)fds, nfds, &ts, NULL);
+     }
+ #else
++#ifdef __APPLE__
++    /*
++     * Kronos: macOS has no ppoll and poll() rounds a 10 us guest sleep up to
++     * 1.1 ms, which starves the synth engine. select() waits in microseconds.
++     */
++    if (timeout > 0 && timeout < 10 * SCALE_MS) {
++        struct timeval tv = { .tv_usec = DIV_ROUND_UP(timeout, SCALE_US) };
++        fd_set r, w, x;
++        int maxfd = -1, ready = 0;
++        guint i;
++
++        FD_ZERO(&r);
++        FD_ZERO(&w);
++        FD_ZERO(&x);
++        for (i = 0; i < nfds; i++) {
++            int fd = fds[i].fd;
++
++            fds[i].revents = 0;
++            if (fd < 0) {
++                continue;
++            }
++            if (fd >= FD_SETSIZE) {
++                goto use_poll;
++            }
++            if (fds[i].events & G_IO_IN) {
++                FD_SET(fd, &r);
++            }
++            if (fds[i].events & G_IO_OUT) {
++                FD_SET(fd, &w);
++            }
++            if (fds[i].events & G_IO_PRI) {
++                FD_SET(fd, &x);
++            }
++            maxfd = MAX(maxfd, fd);
++        }
++        ready = select(maxfd + 1, &r, &w, &x, &tv);
++        /* let poll() fill in revents, including HUP and ERR */
++        return ready > 0 ? g_poll(fds, nfds, 0) : ready;
++    }
++use_poll:
++#endif
+     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
+ #endif
+ }

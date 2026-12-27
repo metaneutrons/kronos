@@ -120,9 +120,9 @@ The Host's synthesis engine controls coprocessor scanning by writing an 8-bit ma
 
 When the user touches the panel, the coprocessor generates a 4-byte touch coordinate frame:
 ```
-[X_raw, Y_raw, 0x1P, 0x00]
+[Y_raw, X_raw, 0x1P, 0x00]
 ```
-Where `P` represents the active logical panel ID (`byte[2] & 0x0F`), ranging from 0 to 15. The Host's `HandleTouchPanel` routine converts the raw coordinates into standard MIDI control values using linear scaling:
+Where `P` is the touch phase: `1` finger down, `2` finger up, `3` drag. The GUI (Eva) scales both bytes to the 800 × 600 screen, `Y_raw` first. In addition, the Host's `HandleTouchPanel` routine converts the raw coordinates into standard MIDI control values using linear scaling:
 
 $$\Delta X = X_{\text{raw}} - 64, \quad \text{where } X_{\text{raw}} \in [64, 191]$$
 
@@ -177,13 +177,17 @@ The `controller_id` byte (`byte[2] & 0x3F`) maps directly to specific physical h
 
 | Controller ID | Physical Hardware Control | Operational Notes |
 | :---: | :--- | :--- |
-| **`0 - 7`** | Realtime Control Knobs 1 - 8 | Continuous rotary pots |
-| **`8 - 15`** | Mixer Drawbars / Sliders 1 - 8 | Linear volume sliders |
-| **`16`** | Joystick X-Axis | Pitch bend control (centered at 512) |
-| **`17`** | Joystick Y-Axis | Modulation control |
-| **`18`** | Ribbon Controller | Linear touch-sensitive ribbon |
-| **`19 - 23`** | Pedals 1 - 5 | Continuous expression and damper inputs |
-| **`24`** | Mode Selector | Dispatches control behavior based on active system state |
+| **`1`**, **`2`** | Joystick X, Y | Centered at 512 |
+| **`3`**, **`4`** | Ribbon X, Z | |
+| **`5`**, **`6`** | Vector joystick X, Y | |
+| **`7`** | Aftertouch | |
+| **`8 - 15`** | Realtime Control Knobs 1 - 8 | Continuous rotary pots |
+| **`16 - 23`** | Mixer Sliders 1 - 8 | Linear sliders |
+| **`24`** | Master Volume slider | |
+| **`25`**, **`26`** | Value slider, Tempo knob | |
+| **`27`**, **`28`**, **`29`** | Foot pedal, Foot switch, Damper | |
+
+At startup the engine asks for the position of controls 8 - 26 with `[0x00, id, 0xA0, 0x01]` commands, many of them in one bulk packet. The coprocessor answers each with a normal analog event.
 
 ### Coprocessor Event Packing Implementation
 
