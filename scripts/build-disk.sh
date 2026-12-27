@@ -22,7 +22,7 @@ UPDATE_SHA256="19d7b6bbb1ce3895377a576d2324d65c44a78aa0da556a9969af23d46afcf6fd"
 UPDATE_ZIP="downloads/KRONOS_Update_3_2_2.zip"
 
 DISK="local/kronos.img"
-REAUTH="$(ls local/*.reauth 2>/dev/null | head -1)"
+REAUTH="$(ls local/*.reauth 2>/dev/null | head -1 || true)"
 
 # AES-256-CBC keys (identical across all Kronos versions)
 KEY_EVA="342ee59d549c7d329d835537be0540d"
@@ -56,7 +56,7 @@ echo "[2/7] Extracting base system from DVD1 + 3.2.2 update..."
 TMPDIR=$(mktemp -d)
 trap "rm -rf $TMPDIR" EXIT
 
-7z e "$DVD1_FILE" -o"$TMPDIR" system.tar.gz -y >/dev/null 2>&1
+7z e "$DVD1_FILE" -o"$TMPDIR" system.tar.gz sounds.tar.gz -y >/dev/null
 unzip -o -j "$UPDATE_ZIP" "KRONOS_Update_3_2_2/KRONOS_Update_3_2_2.tar.gz" -d "$TMPDIR" >/dev/null
 
 # --- Step 3: Create disk image ---
@@ -78,25 +78,32 @@ PARTS
 echo "[4/7] Formatting and extracting system..."
 LOOP=$(sudo losetup --find --show --partscan "$DISK")
 sudo mkfs.ext2 -q "${LOOP}p2"
-sudo mkfs.ext2 -q "${LOOP}p5"
-sudo mkfs.ext3 -q "${LOOP}p6"
-sudo mkswap "${LOOP}p3" >/dev/null
+sudo mkfs.ext2 -q -L /korg/ro "${LOOP}p5"
+sudo mkfs.ext3 -q -L /korg/rw "${LOOP}p6"
+sudo mkswap -L swap "${LOOP}p3" >/dev/null
 
 ROOT="/tmp/kronos_root_$$"
 sudo mkdir -p "$ROOT"
 sudo mount "${LOOP}p2" "$ROOT"
+# Same layout as real hardware: /etc/OA.si mounts sda5 on /korg/ro and sda6 on /korg/rw
+sudo mkdir -p "$ROOT/korg/ro" "$ROOT/korg/rw"
+sudo mount "${LOOP}p5" "$ROOT/korg/ro"
+sudo mount "${LOOP}p6" "$ROOT/korg/rw"
 
 # Extract base system from DVD1
-sudo tar xzf "$TMPDIR/system.tar.gz" -C "$ROOT" 2>/dev/null
-if [ -d "$ROOT/mnt/sbin" ]; then
-    sudo cp -a "$ROOT"/mnt/* "$ROOT/" && sudo rm -rf "$ROOT/mnt"
-fi
+# Archive paths are all under mnt/
+sudo tar xzf "$TMPDIR/system.tar.gz" -C "$ROOT" --strip-components=1
+
+# Factory programs/combis/set lists (/korg/rw/PRELOAD); archive paths start with ./mnt/
+sudo tar xzf "$TMPDIR/sounds.tar.gz" -C "$ROOT" --strip-components=2
+
+# Sample banks for the SGX pianos (11 GB). The HD-1 ROM samples are not on DVD1.
+printf '%s\n' 06 06_1 06_2 07 07_1 07_2 214 | xargs -P 4 -I{} bash -c \
+    'set -o pipefail; 7z x -so "$1" PCMBank{}.tar.gz 2>/dev/null | sudo tar xz -C "$2" --strip-components=1' \
+    _ "$DVD1_FILE" "$ROOT"
 
 # Overlay 3.2.2 update (newer kernel, modules, images)
-sudo tar xzf "$TMPDIR/KRONOS_Update_3_2_2.tar.gz" -C "$ROOT" 2>/dev/null
-if [ -d "$ROOT/mnt/sbin" ]; then
-    sudo cp -a "$ROOT"/mnt/* "$ROOT/" && sudo rm -rf "$ROOT/mnt"
-fi
+sudo tar xzf "$TMPDIR/KRONOS_Update_3_2_2.tar.gz" -C "$ROOT" --strip-components=1
 
 # Extract kernel
 mkdir -p local
@@ -171,6 +178,40 @@ if [ "${PATCH_KEYBED:-}" = "1" ]; then
     echo "  ✓ OA.ko (keybed bypass at +$KEYBED_OFF)"
 fi
 
+# patch_at FILE OFFSET OLD NEW (hex): refuses to touch bytes it does not know
+patch_at() {
+    local have
+    have=$(sudo dd if="$1" bs=1 skip=$(($2)) count=$((${#3} / 2)) 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+    [ "$have" = "$4" ] && return 0
+    [ "$have" = "$3" ] || { echo "ERROR: $1+$2 is $have, expected $3" >&2; return 1; }
+    printf "$(sed 's/../\\x&/g' <<<"$4")" | sudo dd of="$1" bs=1 seek=$(($2)) conv=notrunc 2>/dev/null
+}
+
+# OA.ko: voice admission on a single emulated CPU. The engine takes the time its
+# threads wait for each other on other CPUs as free time; with one CPU that is
+# always 0 and every note is refused. Report 1,000,000 free cycles per tick, and
+# do not cut voices when the host stalls for a moment (3.2.2 offsets).
+# Limitation: fixed budget; too many voices crackle instead of being stolen.
+OA_TEXT_OFF=$(objdump -h "$OA" | awk '$2 == ".text" {print "0x"$6}')
+patch_at "$OA" $(($OA_TEXT_OFF + 0x5ea20)) 5589e583e4f0 b840420f00c3  # GetAvailableIdleCycles
+patch_at "$OA" $(($OA_TEXT_OFF + 0x5d710)) 5589e5 31c0c3              # AssessSubRateTick
+echo "  ✓ OA.ko (single-CPU voice budget)"
+
+# Eva: its loader threads lose a SIGUSR1 that arrives just before sigwait(), and
+# the GUI then hangs at "Loading bank data...". Block the signal
+# (pthread_sigmask) instead of installing the empty handler (sigaction).
+EVAMNT="$TMPDIR/eva_mount"
+sudo mkdir -p "$EVAMNT"
+sudo mount -o loop "$ROOT/korg/ro/Eva.img" "$EVAMNT"
+patch_at "$EVAMNT/Eva" 0x9e0d94 \
+    89542404c704240a0000008db424ac010000e8b132 \
+    896c2404c70424000000008db424ac010000e8213a
+sudo umount "$EVAMNT"
+echo "  ✓ Eva (loader thread signal race)"
+
+# The GUI opens /dev/fb1; there is only one framebuffer here
+sudo ln -sf fb0 "$ROOT/dev/fb1"
+
 # Install .pairFact3
 if [ -f "$REAUTH" ]; then
     sudo cp "$REAUTH" "$ROOT/.pairFact3"
@@ -178,14 +219,23 @@ fi
 
 # --- Step 7: Create boot script ---
 echo "[7/7] Creating boot configuration..."
-sudo mkdir -p "$ROOT/korg/Eva" "$ROOT/korg/Mod" "$ROOT/korg/ro/WaveMotion"
+sudo mkdir -p "$ROOT/korg/Eva" "$ROOT/korg/Mod" "$ROOT/korg/rw/PCM/WaveMotion"
+
+# Serial shell on ttyS0 (the image ships no ttyS0 node and no getty).
+# Must precede the l3 "wait" entry, or init only starts it after OA.rc returns.
+[ -e "$ROOT/dev/ttyS0" ] || sudo mknod -m 666 "$ROOT/dev/ttyS0" c 4 64
+sudo sed -i '/^l3:/i s0:3:respawn:/bin/bash -c "exec /bin/bash -i </dev/ttyS0 >/dev/ttyS0 2>&1"' "$ROOT/etc/inittab"
 
 sudo tee "$ROOT/sbin/loadoa.sh" >/dev/null <<'BOOT'
 #!/bin/bash
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
-mount -o loop,ro /korg/ro/Eva.img /korg/Eva 2>/dev/null
-mount -o loop,ro /korg/ro/Mod.img /korg/Mod 2>/dev/null
-mount -o loop,ro /korg/ro/WaveMotion.img /korg/ro/WaveMotion 2>/dev/null
+# "loadoa -u" is called on shutdown; nothing to unload here
+[ "$1" = "-u" ] && exit 0
+exec >/tmp/loadoa.log 2>&1
+set -x
+# Mod.img is deliberately not mounted: it would hide the patched OA.ko in /korg/Mod
+mount -n -o loop,ro /korg/ro/Eva.img /korg/Eva
+mount -n -o loop,ro /korg/ro/WaveMotion.img /korg/rw/PCM/WaveMotion
 insmod /usr/realtime/modules/rtai_hal.ko rtai_cpufreq_arg=2496000000 rtai_apicfreq_arg=1000000000
 insmod /usr/realtime/modules/rtai_sched.ko
 insmod /usr/realtime/modules/rtai_sem.ko
@@ -200,7 +250,9 @@ insmod /sbin/USBMidiAccessory.ko
 insmod /sbin/loadmod.ko
 insmod /korg/Mod/OA.ko
 echo "OA: $?" > /dev/ttyS0
+(/korg/Eva/Eva >/tmp/eva.log 2>&1; echo "Eva exited: $?" > /dev/ttyS0) &
 echo "=== DONE ===" > /dev/ttyS0
+exit 0
 BOOT
 sudo chmod +x "$ROOT/sbin/loadoa.sh"
 
@@ -211,6 +263,7 @@ fi
 sudo ln -sf /sbin/loadoa.sh "$ROOT/sbin/loadoa"
 
 # Cleanup
+sudo umount "$ROOT/korg/ro" "$ROOT/korg/rw"
 sudo umount "$ROOT"
 sudo losetup -d "$LOOP"
 sudo rmdir "$ROOT"
