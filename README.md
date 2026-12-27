@@ -49,6 +49,21 @@ make qemu    # Builds QEMU with custom NKS4 + keybed devices
 make run     # Boots the Kronos synth engine in QEMU
 ```
 
+### Playing it
+
+`make run` opens the Kronos screen after about a minute. Close the start-up dialogs with a click, pick a slot, play.
+
+| Input | Does |
+|-------|------|
+| Mouse / wheel | Touch screen / value dial |
+| `A W S E D F T G Y H U J K O L P ;` | Piano keys (`Z` / `X`: octave down / up) |
+| `F1` – `F7` | Combi, Program, Sequencer, Sampling, Global, Disk, Set List |
+| `F8`, `F9`, `Esc`, `Return` | Compare, Help, Exit, Enter |
+| `0` – `9` `-` `.`, `Up` / `Down`, `Space` | Number pad, Inc / Dec, sequencer Start/Stop |
+| `local/midi.sock` | Raw MIDI bytes sent to this Unix socket play the synth |
+
+Closing the window is a power cut; `./scripts/run.sh -snapshot` keeps the disk image unchanged. DVD1 only has the samples of the German and Japanese grand pianos (EXs6, EXs7) and EXs214. On a fresh image, enable them once in Global > KSC Auto-Load: `Add KSC`, `FACTORY/PRELOAD_Individual_KSC`. The other sample banks are on Korg's other restore discs, so drums and most HD-1 programs and combis stay silent.
+
 ### Prerequisites
 
 | Tool | Purpose |
@@ -75,6 +90,8 @@ The build system downloads Korg's publicly available recovery DVDs, decrypts the
 |--------|-------|--------|
 | `loadmod.ko` | 4 × 6-byte NOP | Anti-tamper checks fail (QEMU vmalloc addresses differ) |
 | `OA.ko` | 1 byte (`je` → `jmp`) | Atmel crypto chip not present |
+| `OA.ko` | 6 + 5 bytes | Free CPU time is measured as waiting between CPUs; with one emulated CPU it reads 0 and every note is refused |
+| `Eva` | 4 bytes | Loader threads can miss a wake-up signal and hang the start-up |
 
 On physical hardware with an ESP32 providing correct Atmel responses and keyboard UART, **no patches are needed**.
 
